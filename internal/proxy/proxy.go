@@ -102,7 +102,8 @@ type Router interface {
 // deploys as an ordinary recreate project; the proxy then watches DynamicDir
 // for the routes written on each Blue/Green switch. Only ENV_NAME is available
 // to the rendered compose file, so the proxy is immune to stack/env variable
-// churn — kompensator controls everything it references.
+// churn — kompensator controls everything it references. (Image is resolved by
+// kompensator before rendering, so it is a literal by the time it gets here.)
 type ManagedSpec struct {
 	// Name is the proxy's compose service name within its synthesized project.
 	Name string
@@ -118,6 +119,9 @@ type ManagedSpec struct {
 	// Publish maps host ports onto the proxy, e.g. "8080:80". Empty = in-cluster
 	// only.
 	Publish []string
+	// Image is the container image to run. Empty means the Provisioner's
+	// built-in default.
+	Image string
 }
 
 // ManagedNetwork is one docker network a managed proxy attaches to. It is always

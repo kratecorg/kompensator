@@ -505,6 +505,7 @@ const defaultProxyName = "internal"
 //	  kind: traefik
 //	  networks: [carimco-${ENV_NAME}]
 //	  publish: ["8080:80"]
+//	  image: traefik:v3.7
 type ManagedProxy struct {
 	// Name is the proxy's logical name within the stack (also its compose service
 	// name and the default target of the stack's bindings). Defaults to
@@ -523,6 +524,14 @@ type ManagedProxy struct {
 	// proxy is only reachable in-cluster (e.g. chained behind a user-managed edge
 	// proxy that joins one of its networks).
 	Publish []string `yaml:"publish,omitempty"`
+	// Image overrides the container image the proxy runs (e.g. "traefik:v3.7").
+	// Empty uses the kind's built-in default. It may reference the identity
+	// built-ins (${ENV_NAME}, ${STACK_NAME}, ...) and the stack/env variables, so
+	// an environment can pin its own version, e.g. image: ${TRAEFIK_IMAGE} with
+	// TRAEFIK_IMAGE set only in that environment's env.yml. An expansion that
+	// yields the empty string falls back to the default; a referenced variable
+	// that is unset inside a non-empty value is an error.
+	Image string `yaml:"image,omitempty"`
 }
 
 // UnmarshalYAML accepts either a bare kind (scalar, "traefik") or a mapping of

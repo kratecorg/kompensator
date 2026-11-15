@@ -27,3 +27,26 @@ func TestTraefikComposeTrustsPrivateProxyNetworks(t *testing.T) {
 		}
 	}
 }
+
+func TestTraefikComposeImage(t *testing.T) {
+	spec := ManagedSpec{
+		Name:       "internal",
+		Env:        "preprod",
+		Stack:      "carimco",
+		DynamicDir: "/tmp/dynamic",
+		Networks:   []ManagedNetwork{{Name: "external"}},
+	}
+	for _, tc := range []struct{ image, want string }{
+		{"", "image: " + DefaultTraefikImage},
+		{"traefik:v3.1.7", "image: traefik:v3.1.7"},
+	} {
+		spec.Image = tc.image
+		compose, err := (traefik{}).Compose(spec)
+		if err != nil {
+			t.Fatalf("Compose(image=%q) error = %v", tc.image, err)
+		}
+		if !strings.Contains(string(compose), tc.want) {
+			t.Errorf("Compose(image=%q) does not contain %q:\n%s", tc.image, tc.want, compose)
+		}
+	}
+}

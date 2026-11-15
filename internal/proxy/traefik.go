@@ -15,10 +15,11 @@ import (
 // (the demo proxy stack defines "web").
 const traefikEntryPoint = "web"
 
-// traefikImage is the image kompensator runs for a stack-internal (managed)
-// Traefik. The static config is supplied entirely on the command line so no
-// Docker provider or socket is needed.
-const traefikImage = "traefik:v3.1"
+// DefaultTraefikImage is the image kompensator runs for a stack-internal
+// (managed) Traefik unless the stack overrides it (ManagedSpec.Image). The
+// static config is supplied entirely on the command line so no Docker provider
+// or socket is needed.
+const DefaultTraefikImage = "traefik:v3.7"
 
 func init() {
 	Register("traefik", func() (Router, error) { return traefik{}, nil })
@@ -129,6 +130,11 @@ func (traefik) Compose(spec ManagedSpec) ([]byte, error) {
 		return nil, fmt.Errorf("managed traefik: at least one network is required")
 	}
 
+	image := spec.Image
+	if image == "" {
+		image = DefaultTraefikImage
+	}
+
 	svcNets := make(map[string]traefikComposeSvcNet, len(spec.Networks))
 	topNets := make(map[string]traefikComposeNetwork, len(spec.Networks))
 	for i, n := range spec.Networks {
@@ -142,7 +148,7 @@ func (traefik) Compose(spec ManagedSpec) ([]byte, error) {
 	doc := traefikCompose{
 		Services: map[string]traefikComposeService{
 			spec.Name: {
-				Image:   traefikImage,
+				Image:   image,
 				Restart: "unless-stopped",
 				Command: []string{
 					"--providers.file.directory=/dynamic",

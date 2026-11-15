@@ -765,7 +765,10 @@ func reconcileRepo(ctx context.Context, log *slog.Logger, names runtime.Names, o
 		// narrowed to one project leaves it alone: the proxy is a project of its own
 		// and fronts siblings this run was told not to touch.
 		if stack.Proxy != nil && opts.Project == "" {
-			if err := reconcileManagedProxy(ctx, log, names, opts, stackName, *stack.Proxy, &res); err != nil {
+			// The proxy is not a project, so it sees only the stack-wide variable
+			// layers (stack defaults < env < env+node < placement < placement+node).
+			proxyVars := repo.ResolveVariables(stack.Variables, env, placement, "", names.Node)
+			if err := reconcileManagedProxy(ctx, log, names, opts, stackName, *stack.Proxy, proxyVars, &res); err != nil {
 				log.Error("managed proxy reconcile failed", "stack", stackName, "proxy", stack.Proxy.Name, "error", err)
 				res.Failed++
 			}
@@ -1270,7 +1273,7 @@ func switchProxy(ctx context.Context, log *slog.Logger, names runtime.Names, opt
 // env is just ENV_NAME — the only variable the generated compose references —
 // so stack/env variable churn never recreates the proxy; only a change to the
 // declaration itself (networks, publish, dynamic dir) does.
-func reconcileManagedProxy(ctx context.Context, log *slog.Logger, names runtime.Names, opts Options, stack string, mp repo.ManagedProxy, res *Result) error {
+func reconcileManagedProxy(ctx context.Context, log *slog.Logger, names runtime.Names, opts Options, stack string, mp repo.ManagedProxy, vars map[string]string, res *Result) error {
 	project := "proxy-" + mp.Name
 	plog := log.With("stack", stack, "project", project, "strategy", "recreate", "proxy", mp.Kind)
 
@@ -1292,7 +1295,15 @@ func reconcileManagedProxy(ctx context.Context, log *slog.Logger, names runtime.
 		}
 		nets[i] = proxy.ManagedNetwork{Name: expandIdentity(n.Name, names, opts.Env, stack), Aliases: aliases}
 	}
+	image, err := expandProxyImage(mp.Image, names, opts.Env, stack, vars)
+	if err != nil {
+		return err
+	}
+	if image != "" {
+		plog = plog.With("image", image)
+	}
 	composeYAML, err := prov.Compose(proxy.ManagedSpec{
+		Image:      image,
 		Name:       mp.Name,
 		Env:        opts.Env,
 		Stack:      stack,
@@ -1368,6 +1379,40 @@ func expandIdentity(s string, names runtime.Names, env, stack string) string {
 		"REPO_NAME":    names.Repo,
 	}
 	return os.Expand(s, func(k string) string { return repl[k] })
+}
+
+// expandProxyImage resolves a managed proxy's image override. Identity
+// built-ins win over stack/env variables, mirroring buildEnv. An expansion that
+// yields the empty string (no override, or e.g. ${TRAEFIK_IMAGE} unset in this
+// environment) returns "" so the proxy kind's default applies; a variable left
+// unset inside an otherwise non-empty value (e.g. "traefik:${TRAEFIK_TAG}") is
+// an error rather than a broken image reference.
+func expandProxyImage(image string, names runtime.Names, env, stack string, vars map[string]string) (string, error) {
+	if image == "" {
+		return "", nil
+	}
+	identity := map[string]string{
+		"ENV_NAME":     env,
+		"STACK_NAME":   stack,
+		"STACK_PREFIX": names.StackPrefix(env, stack),
+		"NODE_NAME":    names.Node,
+		"REPO_NAME":    names.Repo,
+	}
+	var missing []string
+	out := strings.TrimSpace(os.Expand(image, func(k string) string {
+		if v, ok := identity[k]; ok {
+			return v
+		}
+		if v, ok := vars[k]; ok {
+			return v
+		}
+		missing = append(missing, k)
+		return ""
+	}))
+	if out != "" && len(missing) > 0 {
+		return "", fmt.Errorf("managed proxy image %q: undefined variable(s) %s", image, strings.Join(missing, ", "))
+	}
+	return out, nil
 }
 
 // buildEnv assembles the compose env vars for a deploy: the stack/env variables

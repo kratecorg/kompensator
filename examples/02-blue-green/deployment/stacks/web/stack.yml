@@ -14,6 +14,10 @@ networks:
 # an external edge proxy reaches it under the alias "web-traefik".
 proxy:
   kind: traefik
+  # Optional image override (default: kompensator's built-in Traefik version).
+  # Pin per environment with e.g. image: ${TRAEFIK_IMAGE} and TRAEFIK_IMAGE set
+  # in that environment's env.yml variables; unset falls back to the default.
+  # image: traefik:v3.7
   networks:
     - name: ${STACK_PREFIX}-external
       aliases:
