@@ -176,8 +176,10 @@ kompensator -home /opt/controller node add node1 ssh://peter@node1.example.org
 
 This copies the binary, writes `node.yml` and a fresh `age.key`, clones the repo
 on the node, installs the reconcile crontab entry, registers the node in
-`inventory/nodes.yml` (commit + push) and rekeys every environment's secrets so
-the new node can decrypt them.
+`inventory/nodes.yml` (commit + push) and rekeys the secrets the new node is a
+recipient of, so it can decrypt them. Secrets of stacks pinned to other nodes
+are left alone; after pinning a stack to the new node in `env.yml`, run
+`secrets rekey <env>`.
 
 Useful flags: `--schedule '*/5 * * * *'` for a slower loop, `--status-writeback`
 to publish reconcile status to Git (requires a write-capable deploy key on the

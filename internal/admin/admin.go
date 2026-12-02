@@ -346,7 +346,7 @@ func provisionRemote(ctx context.Context, log *slog.Logger, loc repo.Location, b
 }
 
 // registerNode adds the node to the repo's inventory (commit + push) and rekeys
-// the repo's environments so the new node becomes a recipient of their secrets.
+// the secrets the new node is a recipient of.
 func registerNode(ctx context.Context, log *slog.Logger, home, repoName, name, location, recipient string) error {
 	r, dest, err := syncedRepo(ctx, home, repoName)
 	if err != nil {
@@ -367,14 +367,17 @@ func registerNode(ctx context.Context, log *slog.Logger, home, repoName, name, l
 	}
 	log.Info("node registered in inventory", "node", name, "location", location)
 
-	// The new node must become a recipient of every environment's secrets, or it
-	// cannot decrypt them on reconcile. Rekey each environment to include it.
+	// The new node must become a recipient of the secrets it will have to
+	// decrypt on reconcile. Only those are rekeyed: a secret of a stack or an
+	// environment pinned to other nodes keeps its ciphertext, so one the
+	// controller cannot open does not fail the registration of a node it was
+	// never meant for.
 	envs, err := repo.ListEnvironments(dest)
 	if err != nil {
 		return err
 	}
 	for _, env := range envs {
-		if err := rekeyEnv(ctx, log, r, dest, home, env); err != nil {
+		if err := rekeyEnv(ctx, log, r, dest, home, env, recipient); err != nil {
 			return fmt.Errorf("rekey %s after adding node: %w", env, err)
 		}
 	}
@@ -581,60 +584,36 @@ func SecretsRekey(ctx context.Context, home, repoName, env string, log *slog.Log
 	if err != nil {
 		return err
 	}
-	return rekeyEnv(ctx, log, r, dest, home, env)
+	return rekeyEnv(ctx, log, r, dest, home, env, "")
 }
 
-// rekeyEnv re-encrypts every *.yml.age of an environment for the current
-// recipient set and pushes the change. It is a no-op (no commit) when the
-// environment has no secrets. Shared by SecretsRekey and NodeSetEnv.
-func rekeyEnv(ctx context.Context, log *slog.Logger, r config.Repo, dest, home, env string) error {
-	dir := filepath.Join(dest, "environments", env, "secrets")
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			log.Info("no secrets to rekey", "env", env)
-			return nil
-		}
-		return err
-	}
-
-	var changed []string
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yml.age") {
-			continue
-		}
-		stack := strings.TrimSuffix(e.Name(), ".yml.age")
-		recipients, err := stackRecipients(home, dest, env, stack)
-		if err != nil {
-			return err
-		}
-		full := filepath.Join(dir, e.Name())
-		data, err := os.ReadFile(full)
-		if err != nil {
-			return err
-		}
-		values, err := secrets.DecryptMap(secrets.KeyPath(home), data)
-		if err != nil {
-			return fmt.Errorf("decrypt %s: %w", e.Name(), err)
-		}
-		cipher, err := secrets.EncryptMap(recipients, values)
-		if err != nil {
-			return err
-		}
-		if err := os.WriteFile(full, cipher, 0o644); err != nil {
-			return err
-		}
-		changed = append(changed, filepath.Join("environments", env, "secrets", e.Name()))
-	}
-	fileChanged, err := rekeyEnvFiles(log, dest, home, env)
+// rekeyEnv re-encrypts the secrets of an environment (stack maps and file
+// secret blobs) for their current recipient sets and pushes the change. It is a
+// no-op (no commit) when nothing needs rekeying. Shared by SecretsRekey and
+// registerNode.
+//
+// onlyFor narrows the rekey to secrets whose recipient set contains that age
+// recipient; everything else keeps its ciphertext and is not even decrypted.
+// Empty means every secret of the environment.
+//
+// Nothing is written until every secret has been decrypted and re-encrypted in
+// memory, so a blob the controller cannot decrypt leaves the checkout clean
+// instead of half rekeyed (a dirty checkout fails the next sync).
+func rekeyEnv(ctx context.Context, log *slog.Logger, r config.Repo, dest, home, env, onlyFor string) error {
+	planned, err := planRekey(log, dest, home, env, onlyFor)
 	if err != nil {
 		return err
 	}
-	changed = append(changed, fileChanged...)
-
-	if len(changed) == 0 {
+	if len(planned) == 0 {
 		log.Info("no secrets to rekey", "env", env)
 		return nil
+	}
+	changed := make([]string, 0, len(planned))
+	for _, f := range planned {
+		if err := os.WriteFile(filepath.Join(dest, f.path), f.cipher, 0o644); err != nil {
+			return err
+		}
+		changed = append(changed, f.path)
 	}
 	msg := fmt.Sprintf("secrets: rekey %s", env)
 	if err := gitsync.CommitPush(ctx, dest, r.Branch, msg, changed...); err != nil {
@@ -644,11 +623,67 @@ func rekeyEnv(ctx context.Context, log *slog.Logger, r config.Repo, dest, home, 
 	return nil
 }
 
-// rekeyEnvFiles re-encrypts every file secret blob of an environment for its
-// current recipient set, returning the repo-relative paths it rewrote (to be
-// committed by the caller). A blob whose declaration has been removed from
-// env.yml is skipped with a warning rather than failing the whole rekey.
-func rekeyEnvFiles(log *slog.Logger, dest, home, env string) ([]string, error) {
+// rekeyedFile is one secret re-encrypted in memory: its repo-relative path and
+// the new ciphertext.
+type rekeyedFile struct {
+	path   string
+	cipher []byte
+}
+
+// planRekey re-encrypts the secrets of an environment in memory and returns
+// what rekeyEnv has to write. It touches no file, so any error leaves the
+// checkout as it was. See rekeyEnv for onlyFor.
+func planRekey(log *slog.Logger, dest, home, env, onlyFor string) ([]rekeyedFile, error) {
+	dir := filepath.Join(dest, "environments", env, "secrets")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	var planned []rekeyedFile
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yml.age") {
+			continue
+		}
+		stack := strings.TrimSuffix(e.Name(), ".yml.age")
+		recipients, err := stackRecipients(home, dest, env, stack)
+		if err != nil {
+			return nil, err
+		}
+		if !rekeyWanted(recipients, onlyFor) {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		values, err := secrets.DecryptMap(secrets.KeyPath(home), data)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt %s: %w", e.Name(), err)
+		}
+		cipher, err := secrets.EncryptMap(recipients, values)
+		if err != nil {
+			return nil, err
+		}
+		planned = append(planned, rekeyedFile{
+			path:   filepath.Join("environments", env, "secrets", e.Name()),
+			cipher: cipher,
+		})
+	}
+	files, err := planRekeyFiles(log, dest, home, env, onlyFor)
+	if err != nil {
+		return nil, err
+	}
+	return append(planned, files...), nil
+}
+
+// planRekeyFiles is the file secret half of planRekey. A blob whose declaration
+// has been removed from env.yml is skipped with a warning rather than failing
+// the whole rekey.
+func planRekeyFiles(log *slog.Logger, dest, home, env, onlyFor string) ([]rekeyedFile, error) {
 	dir := repo.SecretsFilesDir(dest, env)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -662,7 +697,7 @@ func rekeyEnvFiles(log *slog.Logger, dest, home, env string) ([]string, error) {
 		return nil, err
 	}
 
-	var changed []string
+	var planned []rekeyedFile
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".age") {
 			continue
@@ -677,8 +712,10 @@ func rekeyEnvFiles(log *slog.Logger, dest, home, env string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		full := filepath.Join(dir, entry.Name())
-		cipher, err := os.ReadFile(full)
+		if !rekeyWanted(recipients, onlyFor) {
+			continue
+		}
+		cipher, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
 			return nil, err
 		}
@@ -690,12 +727,26 @@ func rekeyEnvFiles(log *slog.Logger, dest, home, env string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(full, reencrypted, 0o644); err != nil {
-			return nil, err
-		}
-		changed = append(changed, filepath.Join("environments", env, "secrets", "files", entry.Name()))
+		planned = append(planned, rekeyedFile{
+			path:   filepath.Join("environments", env, "secrets", "files", entry.Name()),
+			cipher: reencrypted,
+		})
 	}
-	return changed, nil
+	return planned, nil
+}
+
+// rekeyWanted reports whether a secret with these recipients is part of a rekey
+// narrowed to onlyFor (see rekeyEnv).
+func rekeyWanted(recipients []string, onlyFor string) bool {
+	if onlyFor == "" {
+		return true
+	}
+	for _, r := range recipients {
+		if r == onlyFor {
+			return true
+		}
+	}
+	return false
 }
 
 // writeSecrets encrypts values for the env's recipients and writes + pushes the
