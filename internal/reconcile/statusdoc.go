@@ -44,8 +44,10 @@ type statusDoc struct {
 // "<stack>/<project>".
 type projectStatus struct {
 	ConfigHash string `yaml:"configHash,omitempty"`
-	// MountHash fingerprints the bind-mounted repo files last applied by a
-	// reload; only tracked for projects that declare one.
+	// MountHash fingerprints the bind-mounted repo files the project's
+	// containers last picked up, through a deploy or a reload. A deploy whose
+	// mount content differs from it recreates every container, because Compose
+	// does not notice changed file content by itself.
 	MountHash string                  `yaml:"mountHash,omitempty"`
 	Services  map[string]serviceState `yaml:"services,omitempty"`
 }

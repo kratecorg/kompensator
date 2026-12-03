@@ -966,7 +966,8 @@ func writeDeployHash(home, env, stack, project, hash string) error {
 // invalidateDeployHash clears a project's recorded config fingerprint so the
 // next deploy pass treats it as drifted and recreates it. It is used by the
 // "recreate" secret reload strategy: after a bind-mounted file secret changed,
-// the consuming project must be recreated (--force-recreate) to pick it up.
+// the consuming project must be recreated to pick it up. A missing fingerprint
+// makes the deploy recreate every container (see mustRecreateAll).
 func invalidateDeployHash(home, env, stack, project string) error {
 	d, err := loadStatusDoc(home, env)
 	if err != nil {
@@ -1081,19 +1082,50 @@ func reconcileProject(ctx context.Context, log *slog.Logger, names runtime.Names
 	if p.BlueGreen() {
 		err = blueGreenProject(ctx, plog, names, opts, composeFile, stack, p.Name, extraEnv, desiredRefs, configHash, p.Proxy, proxyNets, res)
 	} else {
-		err = recreateProject(ctx, plog, names, opts, composeFile, stack, p.Name, extraEnv, desiredRefs, configHash, p.Proxy, proxyNets, res)
+		err = recreateProject(ctx, plog, names, opts, composeFile, stack, p.Name, extraEnv, desiredRefs, configHash, mountHash, p.Proxy, proxyNets, res)
 	}
-	if err != nil || p.Reload == nil {
+	if err != nil {
 		return err
 	}
-	return reloadOnMountChange(ctx, plog, opts, stack, p, mounts, mountHash, res.Deployed > deployedBefore, res)
+	deployed := res.Deployed > deployedBefore
+	if p.Reload == nil {
+		if !deployed {
+			return nil
+		}
+		// Record the mount content the containers now run on, so the next
+		// deploy can tell whether it changed (see mustRecreateAll).
+		return writeMountHash(opts.Home, opts.Env, stack, p.Name, mountHash)
+	}
+	return reloadOnMountChange(ctx, plog, opts, stack, p, mounts, mountHash, deployed, res)
+}
+
+// mustRecreateAll reports whether a recreate deploy has to recreate every
+// container of the project instead of leaving the choice to Compose, which only
+// recreates the services whose definition changed. That is the case for
+// everything Compose cannot see:
+//
+//   - --force, which asks for exactly that;
+//   - no recorded fingerprint: a first deploy, a lost status document, or a
+//     file secret / managed file that invalidated it to get its consumer
+//     recreated (see invalidateDeployHash);
+//   - changed content of bind-mounted repo files since the last deploy.
+//
+// Any other drift — an image tag, a variable, the compose file itself — shows
+// in the service definitions, so Compose recreates just the affected services
+// and the rest of the project keeps running.
+func mustRecreateAll(force bool, deployedConfigHash, deployedMountHash, mountHash string) bool {
+	return force || deployedConfigHash == "" || deployedMountHash != mountHash
 }
 
 // recreateProject deploys a project in place (no color). Used for projects that
 // cannot run two colors at once, e.g. a database. A recreate project may still
 // declare proxy bindings; its single (color-less) set of containers is the
 // proxy backend, re-asserted on every reconcile.
-func recreateProject(ctx context.Context, log *slog.Logger, names runtime.Names, opts Options, composeFile, stack, project string, extraEnv []string, desiredRefs map[string]string, configHash string, proxyBindings []repo.ProxyBinding, proxyNets []string, res *Result) error {
+//
+// A deploy recreates only the services Compose sees a change in, unless the
+// drift is one Compose cannot see (mustRecreateAll): then every container of
+// the project is recreated.
+func recreateProject(ctx context.Context, log *slog.Logger, names runtime.Names, opts Options, composeFile, stack, project string, extraEnv []string, desiredRefs map[string]string, configHash, mountHash string, proxyBindings []repo.ProxyBinding, proxyNets []string, res *Result) error {
 	proj := names.Project(opts.Env, stack, project, "")
 
 	running, err := runtime.ProjectImages(ctx, "", proj)
@@ -1101,7 +1133,8 @@ func recreateProject(ctx context.Context, log *slog.Logger, names runtime.Names,
 		return err
 	}
 	imagesInSync := imagesMatch(running, desiredRefs)
-	if imagesInSync && readDeployHash(opts.Home, opts.Env, stack, project) == configHash && !opts.Force {
+	deployedHash := readDeployHash(opts.Home, opts.Env, stack, project)
+	if imagesInSync && deployedHash == configHash && !opts.Force {
 		log.Info("in sync", "images", describeRefs(desiredRefs))
 		// Re-assert the proxy route (idempotent, repairs a lost dynamic file).
 		if err := switchProxy(ctx, log, names, opts, stack, project, "", proxyBindings, proxyNets); err != nil {
@@ -1111,17 +1144,22 @@ func recreateProject(ctx context.Context, log *slog.Logger, names runtime.Names,
 		return nil
 	}
 
-	reason := "drift detected, recreating project"
+	recreateAll := mustRecreateAll(opts.Force, deployedHash, readMountHash(opts.Home, opts.Env, stack, project), mountHash)
+	reason := "drift detected, deploying"
 	switch {
 	case opts.Force:
 		reason = "force redeploy (recreate)"
 	case imagesInSync:
-		reason = "config changed, recreating project"
+		reason = "config changed, deploying"
 	}
-	log.Info(reason, "running", describeImages(running), "desired", describeRefs(desiredRefs))
+	scope := "changed services"
+	if recreateAll {
+		scope = "all services"
+	}
+	log.Info(reason, "recreate", scope, "running", describeImages(running), "desired", describeRefs(desiredRefs))
 
 	labels := runtime.Labels{Repo: names.Repo, Node: names.Node, Env: opts.Env, Stack: stack, Project: project}
-	if err := runtime.Deploy(ctx, composeFile, proj, labels, extraEnv); err != nil {
+	if err := runtime.Deploy(ctx, composeFile, proj, labels, extraEnv, recreateAll); err != nil {
 		return err
 	}
 	if err := runtime.WaitHealthy(ctx, proj, healthTimeout); err != nil {
@@ -1192,7 +1230,7 @@ func blueGreenProject(ctx context.Context, log *slog.Logger, names runtime.Names
 	// part of the config hash: alternating colors are intended, not drift.
 	colorEnv := append(append([]string(nil), extraEnv...), "COLOR="+target)
 	labels := runtime.Labels{Repo: names.Repo, Node: names.Node, Env: opts.Env, Stack: stack, Project: project, Color: target}
-	if err := runtime.Deploy(ctx, composeFile, targetProject, labels, colorEnv); err != nil {
+	if err := runtime.Deploy(ctx, composeFile, targetProject, labels, colorEnv, true); err != nil {
 		return err
 	}
 	log.Info("waiting for new color to become healthy", "color", target, "project", targetProject)
@@ -1350,7 +1388,7 @@ func reconcileManagedProxy(ctx context.Context, log *slog.Logger, names runtime.
 	plog.Info(reason)
 
 	labels := runtime.Labels{Repo: names.Repo, Node: names.Node, Env: opts.Env, Stack: stack, Project: project}
-	if err := runtime.Deploy(ctx, composePath, proj, labels, extraEnv); err != nil {
+	if err := runtime.Deploy(ctx, composePath, proj, labels, extraEnv, true); err != nil {
 		return err
 	}
 	if err := runtime.WaitHealthy(ctx, proj, healthTimeout); err != nil {

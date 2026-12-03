@@ -55,7 +55,7 @@ type SecretFile struct {
 //
 // Recreate names a "<stack>/<project>" that kompensator recreates on change, by
 // invalidating that project's deploy fingerprint so the regular reconcile pass
-// redeploys it with --force-recreate. Use it for consumers that cannot reload
+// redeploys it, recreating every container. Use it for consumers that cannot reload
 // their config live.
 type SecretReload struct {
 	Command  []string `yaml:"command,omitempty"`

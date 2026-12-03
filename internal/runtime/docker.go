@@ -349,17 +349,25 @@ func shortHealth(status string) string {
 // also lets locally-built images work without a registry.
 //
 // Deploy is only called once kompensator has decided a project must be
-// (re)deployed (image drift, config-hash change or --force). It therefore runs
-// with --force-recreate so changes Compose would not notice on its own — most
-// importantly the contents of bind-mounted config files such as haproxy.cfg —
-// are actually applied. On the in-sync path Deploy is not called at all, so
-// this never churns healthy containers needlessly.
+// (re)deployed (image drift, config-hash change or --force). On the in-sync
+// path it is not called at all, so it never churns healthy containers.
+//
+// Without forceRecreate, Compose decides per service: only the services whose
+// resolved definition changed (image, environment, labels, ...) are recreated,
+// the others keep running. That is enough whenever the drift is visible in the
+// compose model.
+//
+// forceRecreate adds --force-recreate, recreating every container of the
+// project. It is required for changes Compose cannot see on its own — most
+// importantly the contents of bind-mounted files such as haproxy.cfg — and for
+// a fresh color of a Blue/Green project, which must never reuse containers a
+// failed earlier attempt left behind.
 //
 // Deploy stamps kompensator's identity labels (see Labels) onto every service
 // via a generated override compose file merged with -f, so later reconciles can
-// recognise the containers as kompensator-managed. --force-recreate guarantees
-// the labels are (re)applied even when nothing else changed.
-func Deploy(ctx context.Context, composeFile, project string, labels Labels, extraEnv []string) error {
+// recognise the containers as kompensator-managed. Labels are part of the
+// service definition, so Compose applies a changed label by itself.
+func Deploy(ctx context.Context, composeFile, project string, labels Labels, extraEnv []string, forceRecreate bool) error {
 	env := append(os.Environ(), "NODE_NAME="+labels.Node)
 	env = append(env, extraEnv...)
 
@@ -373,12 +381,17 @@ func Deploy(ctx context.Context, composeFile, project string, labels Labels, ext
 	}
 	defer os.Remove(overrideFile)
 
-	cmd := exec.CommandContext(ctx, "docker", "compose",
+	args := []string{
+		"compose",
 		"-p", project,
 		"-f", composeFile,
 		"-f", overrideFile,
-		"up", "-d", "--remove-orphans", "--force-recreate",
-	)
+		"up", "-d", "--remove-orphans",
+	}
+	if forceRecreate {
+		args = append(args, "--force-recreate")
+	}
+	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Env = env
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
