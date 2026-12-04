@@ -15,11 +15,15 @@ import (
 // written file is in place when a project that bind-mounts it starts.
 //
 // A run narrowed to a stack delivers that stack's files and the environment's
-// own. A file declared for a different stack is left alone: its reload hook
-// would reach into a scope the run promised not to touch.
+// own. A file declared for a different stack, or whose reload hook targets one,
+// is left alone: the hook would reach into a scope the run promised not to
+// touch.
 func materializeManagedFiles(ctx context.Context, log *slog.Logger, names runtime.Names, opts Options, env repo.Environment) error {
 	for _, file := range env.Files {
 		if opts.Stack != "" && file.Stack != "" && file.Stack != opts.Stack {
+			continue
+		}
+		if reloadOutsideScope(opts, file.Reload) {
 			continue
 		}
 		if err := materializeManagedFile(ctx, log, names, opts, env, file); err != nil {
@@ -50,7 +54,7 @@ func materializeManagedFile(ctx context.Context, log *slog.Logger, names runtime
 	hash := hashBytes(content)
 
 	unchanged := readFileHash(opts.Home, opts.Env, file.Name) == hash
-	if unchanged && fileExists(file.Path) && !opts.Force {
+	if unchanged && fileExists(file.Path) && !opts.forceFiles() {
 		return nil
 	}
 

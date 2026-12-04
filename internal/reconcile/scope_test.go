@@ -89,3 +89,99 @@ func assertFileContent(t *testing.T, path, want string) {
 		t.Fatalf("%s: got %q, want %q", path, got, want)
 	}
 }
+
+// writeStack puts a minimal stack.yml declaring the given projects in a repo.
+func writeStack(t *testing.T, repoRoot, stack string, projects ...string) {
+	t.Helper()
+	body := "name: " + stack + "\nprojects:\n"
+	for _, p := range projects {
+		body += "  - name: " + p + "\n"
+	}
+	path := repo.StackFile(repoRoot, stack)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The scope check runs before any file is written or reload hook fired, so it
+// must tell a mistyped project (error) apart from a stack this repo simply does
+// not declare (not found, no error).
+func TestCheckScope(t *testing.T) {
+	repoRoot := t.TempDir()
+	writeStack(t, repoRoot, "carimco", "infra", "dbproxy")
+	env := scopedFileEnv(t.TempDir())
+
+	found, err := checkScope(repoRoot, env, Options{Stack: "carimco", Project: "dbproxy"})
+	if !found || err != nil {
+		t.Fatalf("declared project: found=%v err=%v", found, err)
+	}
+	found, err = checkScope(repoRoot, env, Options{Stack: "carimco"})
+	if !found || err != nil {
+		t.Fatalf("whole stack: found=%v err=%v", found, err)
+	}
+	found, err = checkScope(repoRoot, env, Options{Stack: "carimco", Project: "backend"})
+	if !found || err == nil {
+		t.Fatalf("undeclared project must be an error: found=%v err=%v", found, err)
+	}
+	found, err = checkScope(repoRoot, env, Options{Stack: "nosuch"})
+	if found || err != nil {
+		t.Fatalf("undeclared stack: found=%v err=%v", found, err)
+	}
+}
+
+// --force on a narrowed run redeploys what was named; it must not rewrite
+// files and bounce their consumers. Proven like the unchanged-value test: a
+// file corrupted behind kompensator's back stays corrupted.
+func TestForceOnANarrowedRunDoesNotRewriteAnUnchangedManagedFile(t *testing.T) {
+	dir := t.TempDir()
+	env := scopedFileEnv(dir)
+	home := t.TempDir()
+	names := runtime.Names{Node: "customer05", Repo: "cd"}
+	path := filepath.Join(dir, "pg-primary")
+
+	run := func(opts Options) {
+		t.Helper()
+		if err := materializeManagedFiles(context.Background(), discardLogger(), names, opts, env); err != nil {
+			t.Fatalf("materialize: %v", err)
+		}
+	}
+	run(Options{Home: home, Env: "preprod"})
+	if err := os.WriteFile(path, []byte("tampered\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	run(Options{Home: home, Env: "preprod", Stack: "carimco", Force: true})
+	assertFileContent(t, path, "tampered\n")
+
+	// A full forced run still restores it.
+	run(Options{Home: home, Env: "preprod", Force: true})
+	assertFileContent(t, path, "customer05\n")
+}
+
+func TestReloadOutsideScope(t *testing.T) {
+	haproxy := &repo.SecretReload{Command: []string{"docker", "kill", "-s", "HUP", "{{container:edge/haproxy}}"}}
+	recreate := &repo.SecretReload{Recreate: "edge/haproxy"}
+	host := &repo.SecretReload{Command: []string{"systemctl", "reload", "nginx"}}
+
+	cases := []struct {
+		name   string
+		stack  string
+		reload *repo.SecretReload
+		want   bool
+	}{
+		{"unnarrowed run", "", haproxy, false},
+		{"command into the named stack", "edge", haproxy, false},
+		{"command into another stack", "carimco", haproxy, true},
+		{"recreate in another stack", "carimco", recreate, true},
+		{"host command names no stack", "carimco", host, false},
+		{"no reload", "carimco", nil, false},
+	}
+	for _, tc := range cases {
+		if got := reloadOutsideScope(Options{Stack: tc.stack}, tc.reload); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

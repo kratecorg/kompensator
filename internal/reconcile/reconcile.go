@@ -34,7 +34,7 @@ type Options struct {
 	Repo    string // empty means: every configured repo; else only this repo
 	Stack   string // empty means: every stack the env places here; else only this one
 	Project string // empty means: every project of the selected stack; else only this one
-	Force   bool   // redeploy even when the desired images are already running
+	Force   bool   // redeploy even when the desired images are already running; a full run also rewrites files (see forceFiles)
 	Prune   bool   // tear down kompensator-managed containers no longer placed here
 
 	// IgnorePause runs even while this home is paused. The pause keeps the cron
@@ -53,6 +53,15 @@ type Options struct {
 // statement would be true of the environment as a whole.
 func (o Options) isNarrowed() bool {
 	return o.Stack != ""
+}
+
+// forceFiles reports whether --force also rewrites file secrets and managed
+// files and re-runs their reload hooks. Only a full run does: a narrowed run
+// forces the redeploy of what it named, and a reload hook reaches containers
+// beyond that (a proxy reload, a connection-dropping repoint), so there the
+// files keep following change detection alone.
+func (o Options) forceFiles() bool {
+	return o.Force && !o.isNarrowed()
 }
 
 // describeScope names a run's narrowing arguments for an error message.
@@ -655,6 +664,19 @@ func reconcileRepo(ctx context.Context, log *slog.Logger, names runtime.Names, o
 		return res, false, nil
 	}
 
+	// A narrowed run is validated before anything is touched: a mistyped stack or
+	// project must fail without having written a file or run a reload hook.
+	if opts.isNarrowed() {
+		found, err := checkScope(repoRoot, env, opts)
+		if err != nil {
+			return res, found, err
+		}
+		if !found {
+			log.Info("stack not declared in this repo's env, skipping repo", "repo", repoRoot, "stack", opts.Stack)
+			return res, false, nil
+		}
+	}
+
 	// Phase 0: create the environment's shared networks/volumes before any stack
 	// deploys, so no project has to own a cross-stack resource.
 	if err := ensureResources(ctx, log, names, opts.Env, "", env.Networks, env.Volumes); err != nil {
@@ -775,6 +797,31 @@ func reconcileRepo(ctx context.Context, log *slog.Logger, names runtime.Names, o
 		}
 	}
 	return res, scopeFound, nil
+}
+
+// checkScope validates a narrowed run's arguments against the repo before the
+// run has any effect. The bool reports whether the environment declares the
+// named stack at all; an error means the stack is declared but cannot be
+// loaded or does not declare the named project.
+func checkScope(repoRoot string, env repo.Environment, opts Options) (bool, error) {
+	declared := false
+	for _, placement := range env.Stacks {
+		if placement.Name == opts.Stack {
+			declared = true
+			break
+		}
+	}
+	if !declared {
+		return false, nil
+	}
+	stack, err := repo.LoadStack(repoRoot, opts.Stack)
+	if err != nil {
+		return true, fmt.Errorf("stack %q: %w", opts.Stack, err)
+	}
+	if err := requireProject(stack, opts.Project); err != nil {
+		return true, fmt.Errorf("stack %q: %w", opts.Stack, err)
+	}
+	return true, nil
 }
 
 // requireProject checks the stack declares the named project, so a mistyped

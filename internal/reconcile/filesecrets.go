@@ -30,8 +30,15 @@ const (
 // changed. It runs before the stack deploy loop so a newly written file is in
 // place when a project that bind-mounts it (re)starts, and so a "recreate"
 // reload can invalidate that project's fingerprint ahead of the loop.
+//
+// A run narrowed to a stack leaves a secret alone whose reload hook targets a
+// different stack; a secret without such a target belongs to the environment
+// and is delivered either way.
 func materializeFileSecrets(ctx context.Context, log *slog.Logger, names runtime.Names, opts Options, repoRoot string, env repo.Environment) error {
 	for _, secret := range env.Secrets {
+		if reloadOutsideScope(opts, secret.Reload) {
+			continue
+		}
 		if err := materializeFileSecret(ctx, log, names, opts, repoRoot, secret); err != nil {
 			return fmt.Errorf("file secret %q: %w", secret.Name, err)
 		}
@@ -68,7 +75,7 @@ func materializeFileSecret(ctx context.Context, log *slog.Logger, names runtime.
 	// Skip when the content is unchanged and the file is already on disk, so an
 	// in-sync reconcile never rewrites the file nor re-runs the reload hook.
 	unchanged := readSecretHash(opts.Home, opts.Env, secret.Name) == hash
-	if unchanged && fileExists(secret.File.Path) && !opts.Force {
+	if unchanged && fileExists(secret.File.Path) && !opts.forceFiles() {
 		return nil
 	}
 
@@ -140,6 +147,34 @@ func runReload(ctx context.Context, log *slog.Logger, opts Options, reload *repo
 		return nil
 	}
 	return runReloadCommand(ctx, log, opts, reload.Command)
+}
+
+// reloadStack returns the stack a reload action targets, taken from its
+// "recreate" reference or its command's {{container:...}} token. It is empty
+// when the action names no project (no reload, or a plain host command).
+func reloadStack(reload *repo.SecretReload) string {
+	if reload == nil {
+		return ""
+	}
+	ref := reload.Recreate
+	if ref == "" {
+		ref, _ = containerRef(reload.Command)
+	}
+	stack, _, err := splitStackProject(ref)
+	if err != nil {
+		return ""
+	}
+	return stack
+}
+
+// reloadOutsideScope reports whether a reload action targets a stack other than
+// the one the run was narrowed to.
+func reloadOutsideScope(opts Options, reload *repo.SecretReload) bool {
+	if opts.Stack == "" {
+		return false
+	}
+	stack := reloadStack(reload)
+	return stack != "" && stack != opts.Stack
 }
 
 // runReloadCommand runs a reload command, expanding a {{container:...}} token to
