@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -591,6 +592,39 @@ type Project struct {
 	// Reload, when set, applies a change to the project's bind-mounted repo
 	// files by signalling the running containers instead of recreating them.
 	Reload *ProjectReload `yaml:"reload,omitempty"`
+	// StopDelay is how long a Blue/Green switch waits between pointing the proxy
+	// at the new color and stopping the old one, as a Go duration ("5s"). The
+	// proxy takes a moment to pick up the new route, and until then it still
+	// sends requests to the old color. Empty means DefaultStopDelay for a project
+	// with a proxy binding and no wait otherwise; "0s" switches the wait off.
+	// Draining the requests still running is not part of this wait: stopping
+	// the old color waits for its containers' own stop grace period.
+	StopDelay string `yaml:"stopDelay,omitempty"`
+}
+
+// DefaultStopDelay covers the time a file-based proxy needs to apply a changed
+// route. Traefik applies a second change no sooner than two seconds after the
+// first (providersThrottleDuration), and a project with two routes writes two.
+const DefaultStopDelay = 5 * time.Second
+
+// StopDelayDuration returns the wait between the proxy switch and stopping the
+// old color (see StopDelay).
+func (p Project) StopDelayDuration() (time.Duration, error) {
+	raw := strings.TrimSpace(p.StopDelay)
+	if raw == "" {
+		if len(p.Proxy) > 0 {
+			return DefaultStopDelay, nil
+		}
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("stopDelay %q is not a duration like \"5s\"", raw)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("stopDelay %q must not be negative", raw)
+	}
+	return d, nil
 }
 
 // ProjectReload is the live reload of a project whose bind-mounted config
@@ -880,6 +914,12 @@ func LoadStack(repoRoot, stack string) (Stack, error) {
 		}
 		if r := s.Projects[i].Reload; r != nil && strings.TrimSpace(r.Signal) == "" {
 			return Stack{}, fmt.Errorf("stack %q project %q: reload needs a signal", s.Name, s.Projects[i].Name)
+		}
+		if _, err := s.Projects[i].StopDelayDuration(); err != nil {
+			return Stack{}, fmt.Errorf("stack %q project %q: %w", s.Name, s.Projects[i].Name, err)
+		}
+		if s.Projects[i].StopDelay != "" && !s.Projects[i].BlueGreen() {
+			return Stack{}, fmt.Errorf("stack %q project %q: stopDelay needs the blue-green strategy", s.Name, s.Projects[i].Name)
 		}
 		// A binding inherits the stack's managed proxy kind when it does not name
 		// one, so the common case needs no per-binding "kind".

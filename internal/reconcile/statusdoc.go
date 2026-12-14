@@ -48,8 +48,13 @@ type projectStatus struct {
 	// containers last picked up, through a deploy or a reload. A deploy whose
 	// mount content differs from it recreates every container, because Compose
 	// does not notice changed file content by itself.
-	MountHash string                  `yaml:"mountHash,omitempty"`
-	Services  map[string]serviceState `yaml:"services,omitempty"`
+	MountHash string `yaml:"mountHash,omitempty"`
+	// ActiveColor is the Blue/Green color the proxy was last pointed at. The
+	// running containers cannot tell it: between the switch and the stop of the
+	// old color both colors run, and after a config-only change both serve the
+	// desired images. A run that broke off there is finished from this record.
+	ActiveColor string                  `yaml:"activeColor,omitempty"`
+	Services    map[string]serviceState `yaml:"services,omitempty"`
 }
 
 // serviceState is the observed running state of one service within a project.

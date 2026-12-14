@@ -53,3 +53,50 @@ projects:
 		t.Fatalf("want missing-signal error, got %v", err)
 	}
 }
+
+func TestStopDelayDuration(t *testing.T) {
+	routed := []ProxyBinding{{Service: "backend", Port: 8080}}
+	tests := []struct {
+		name    string
+		project Project
+		want    string
+		wantErr bool
+	}{
+		{name: "default with a proxy binding", project: Project{Proxy: routed}, want: "5s"},
+		{name: "no wait without a proxy binding", project: Project{}, want: "0s"},
+		{name: "set", project: Project{Proxy: routed, StopDelay: "12s"}, want: "12s"},
+		{name: "switched off", project: Project{Proxy: routed, StopDelay: "0s"}, want: "0s"},
+		{name: "not a duration", project: Project{StopDelay: "5"}, wantErr: true},
+		{name: "negative", project: Project{StopDelay: "-1s"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.project.StopDelayDuration()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("StopDelayDuration() = %s, want an error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.String() != tt.want {
+				t.Errorf("StopDelayDuration() = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadStackRejectsStopDelayOnRecreate(t *testing.T) {
+	root := writeStackFile(t, `name: edge
+projects:
+  - name: haproxy
+    compose: compose/haproxy.yml
+    strategy: recreate
+    stopDelay: 5s
+`)
+	if _, err := LoadStack(root, "edge"); err == nil || !strings.Contains(err.Error(), "stopDelay") {
+		t.Fatalf("LoadStack() error = %v, want one about stopDelay", err)
+	}
+}

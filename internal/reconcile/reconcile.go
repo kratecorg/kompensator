@@ -1010,6 +1010,40 @@ func writeDeployHash(home, env, stack, project, hash string) error {
 	return d.save(home, env)
 }
 
+// readActiveColor returns the Blue/Green color the proxy was last pointed at
+// for a project, or "" when none is recorded.
+func readActiveColor(home, env, stack, project string) string {
+	d, err := loadStatusDoc(home, env)
+	if err != nil {
+		return ""
+	}
+	if p := d.Projects[deployKey(stack, project)]; p != nil {
+		return p.ActiveColor
+	}
+	return ""
+}
+
+// recordSwitch records that the proxy now points at color and which config
+// fingerprint that color was deployed with, in one write: a reader never sees
+// the new color with the old fingerprint. It leaves the document alone when
+// both are already recorded, so an in-sync run does not rewrite it.
+func recordSwitch(home, env, stack, project, color, hash string) error {
+	d, err := loadStatusDoc(home, env)
+	if err != nil {
+		return err
+	}
+	if p := d.Projects[deployKey(stack, project)]; p != nil && p.ActiveColor == color && p.ConfigHash == hash {
+		return nil
+	}
+	if d.Env == "" {
+		d.Env = env
+	}
+	p := d.project(deployKey(stack, project))
+	p.ActiveColor = color
+	p.ConfigHash = hash
+	return d.save(home, env)
+}
+
 // invalidateDeployHash clears a project's recorded config fingerprint so the
 // next deploy pass treats it as drifted and recreates it. It is used by the
 // "recreate" secret reload strategy: after a bind-mounted file secret changed,
@@ -1127,7 +1161,11 @@ func reconcileProject(ctx context.Context, log *slog.Logger, names runtime.Names
 
 	deployedBefore := res.Deployed
 	if p.BlueGreen() {
-		err = blueGreenProject(ctx, plog, names, opts, composeFile, stack, p.Name, extraEnv, desiredRefs, configHash, p.Proxy, proxyNets, res)
+		stopDelay, delayErr := p.StopDelayDuration()
+		if delayErr != nil {
+			return delayErr
+		}
+		err = blueGreenProject(ctx, plog, names, opts, composeFile, stack, p.Name, extraEnv, desiredRefs, configHash, p.Proxy, proxyNets, stopDelay, res)
 	} else {
 		err = recreateProject(ctx, plog, names, opts, composeFile, stack, p.Name, extraEnv, desiredRefs, configHash, mountHash, p.Proxy, proxyNets, res)
 	}
@@ -1234,8 +1272,9 @@ func recreateProject(ctx context.Context, log *slog.Logger, names runtime.Names,
 
 // blueGreenProject deploys a project into the idle color, waits for it to
 // become healthy, points the environment's reverse proxy at it (when the
-// project declares one), then stops the previously active color.
-func blueGreenProject(ctx context.Context, log *slog.Logger, names runtime.Names, opts Options, composeFile, stack, project string, extraEnv []string, desiredRefs map[string]string, configHash string, proxyBindings []repo.ProxyBinding, proxyNets []string, res *Result) error {
+// project declares one), waits stopDelay for the proxy to apply the route, then
+// stops the previously active color.
+func blueGreenProject(ctx context.Context, log *slog.Logger, names runtime.Names, opts Options, composeFile, stack, project string, extraEnv []string, desiredRefs map[string]string, configHash string, proxyBindings []repo.ProxyBinding, proxyNets []string, stopDelay time.Duration, res *Result) error {
 	running, err := runningByColor(ctx, "", names, opts.Env, stack, project)
 	if err != nil {
 		return err
@@ -1247,10 +1286,15 @@ func blueGreenProject(ctx context.Context, log *slog.Logger, names runtime.Names
 	// a prior switch. The fingerprint is tracked per project, independent of the
 	// active color, so a config change forces a switch to the idle color just
 	// like an image change. --force overrides.
-	active := colorServing(running, desiredRefs)
-	if active != "" && readDeployHash(opts.Home, opts.Env, stack, project) == configHash && !opts.Force {
+	plan := planBlueGreen(running, desiredRefs, readActiveColor(opts.Home, opts.Env, stack, project),
+		readDeployHash(opts.Home, opts.Env, stack, project), configHash, opts.Force)
+	active, target := plan.active, plan.target
+	if plan.inSync {
 		log.Info("in sync", "images", describeRefs(desiredRefs), "color", active)
 		if err := switchProxy(ctx, log, names, opts, stack, project, active, proxyBindings, proxyNets); err != nil {
+			return err
+		}
+		if err := recordSwitch(opts.Home, opts.Env, stack, project, active, configHash); err != nil {
 			return err
 		}
 		if err := stopOtherColors(ctx, log, names, opts.Env, stack, project, active, running); err != nil {
@@ -1260,13 +1304,14 @@ func blueGreenProject(ctx context.Context, log *slog.Logger, names runtime.Names
 		return nil
 	}
 
-	target := runtime.OtherColor(currentColor(running))
 	targetProject := names.Project(opts.Env, stack, project, target)
 
 	reason := "drift detected, deploying to idle color"
 	switch {
 	case opts.Force:
 		reason = "force redeploy to idle color"
+	case plan.unfinished:
+		reason = "earlier switch did not finish, deploying to idle color again"
 	case active != "":
 		reason = "config changed, deploying to idle color"
 	}
@@ -1299,10 +1344,21 @@ func blueGreenProject(ctx context.Context, log *slog.Logger, names runtime.Names
 	if err := switchProxy(ctx, log, names, opts, stack, project, target, proxyBindings, proxyNets); err != nil {
 		return err
 	}
-	if err := stopOtherColors(ctx, log, names, opts.Env, stack, project, target, running); err != nil {
+	// From here on the deploy has happened, whatever becomes of the old color:
+	// recording it now lets a run that breaks off below be finished by the next
+	// one, which finds itself in sync and only stops the old color.
+	if err := recordSwitch(opts.Home, opts.Env, stack, project, target, configHash); err != nil {
 		return err
 	}
-	if err := writeDeployHash(opts.Home, opts.Env, stack, project, configHash); err != nil {
+	if stopDelay > 0 && hasOtherColor(running, target) {
+		log.Info("waiting for the proxy to apply the route before stopping the old color", "delay", stopDelay.String())
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(stopDelay):
+		}
+	}
+	if err := stopOtherColors(ctx, log, names, opts.Env, stack, project, target, running); err != nil {
 		return err
 	}
 
@@ -1576,8 +1632,12 @@ func runningByColor(ctx context.Context, host string, names runtime.Names, env, 
 }
 
 // colorServing returns the color whose running images fully match the desired
-// refs, or "" if none does.
-func colorServing(running map[string]map[string]string, desiredRefs map[string]string) string {
+// refs, or "" if none does. When both do (a config-only change that has not
+// stopped its old color yet) it is the one the proxy points at, prefer.
+func colorServing(running map[string]map[string]string, desiredRefs map[string]string, prefer string) string {
+	if prefer != "" && imagesMatch(running[prefer], desiredRefs) {
+		return prefer
+	}
 	for _, color := range runtime.Colors {
 		if imagesMatch(running[color], desiredRefs) {
 			return color
@@ -1595,6 +1655,58 @@ func currentColor(running map[string]map[string]string) string {
 		}
 	}
 	return ""
+}
+
+// blueGreenPlan is what a Blue/Green reconcile does with a project.
+type blueGreenPlan struct {
+	// active is the color serving the desired images, "" when none does.
+	active string
+	// inSync means active stays: only the route is re-asserted and a leftover
+	// other color stopped. Otherwise target is deployed and switched to.
+	inSync bool
+	target string
+	// unfinished marks a deploy that repeats one which broke off before its
+	// switch (see planBlueGreen).
+	unfinished bool
+}
+
+// planBlueGreen decides between staying on the active color and deploying to
+// the idle one. recorded is the color the proxy was last pointed at ("" when
+// unknown), deployedHash the config fingerprint recorded with it.
+func planBlueGreen(running map[string]map[string]string, desiredRefs map[string]string, recorded, deployedHash, configHash string, force bool) blueGreenPlan {
+	routed := routedColor(running, recorded)
+	plan := blueGreenPlan{active: colorServing(running, desiredRefs, routed)}
+	// The desired images run, but in the color the proxy does not point at: an
+	// earlier run broke off before its switch. That color was never confirmed
+	// healthy, so it is deployed again instead of being switched to.
+	plan.unfinished = plan.active != "" && routed != "" && plan.active != routed
+	plan.inSync = plan.active != "" && !plan.unfinished && deployedHash == configHash && !force
+	current := routed
+	if current == "" {
+		current = currentColor(running)
+	}
+	plan.target = runtime.OtherColor(current)
+	return plan
+}
+
+// routedColor returns the recorded color the proxy points at, or "" when there
+// is no record or that color no longer runs (then the record says nothing
+// about the containers that do).
+func routedColor(running map[string]map[string]string, recorded string) string {
+	if recorded != "" && len(running[recorded]) > 0 {
+		return recorded
+	}
+	return ""
+}
+
+// hasOtherColor reports whether a color other than keep is running.
+func hasOtherColor(running map[string]map[string]string, keep string) bool {
+	for color, images := range running {
+		if color != keep && len(images) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // stopOtherColors tears down every running color except keep.

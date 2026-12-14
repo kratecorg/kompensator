@@ -35,6 +35,13 @@ with an external edge proxy that reaches it under the network alias `web-traefik
   run side by side during a switch (no shared host port).
 - A working **healthcheck** is required — it is how kompensator knows the new
   color is ready before flipping traffic.
+- Between the switch and stopping the old color kompensator waits `stopDelay`
+  (default `5s` for a project with a `proxy:` binding; `stopDelay: 0s` in the
+  project switches it off). Traefik needs up to two seconds to apply a changed
+  route and sends requests to the old color until then.
+- Requests still running on the old color are the container's business: give the
+  service a `stop_grace_period` in its compose file and let the application
+  finish its requests on the stop signal. Stopping the old color waits for it.
 
 ## Deploy a new version
 
